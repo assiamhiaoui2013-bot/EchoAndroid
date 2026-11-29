@@ -60,8 +60,8 @@ jobs:
                   applicationId 'com.echo.assistant'
                   minSdk 26
                   targetSdk 35
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
 
               compileOptions {
@@ -92,8 +92,14 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
               <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
                   <package android:name="com.whatsapp" />
                   <package android:name="com.google.android.youtube" />
                   <package android:name="com.android.chrome" />
@@ -102,7 +108,7 @@ jobs:
               </queries>
 
               <application
-                  android:allowBackup="true"
+                  android:allowBackup="false"
                   android:label="Echo"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -219,6 +225,136 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/echo/assistant/Brain.java <<'EOF'
+          package com.echo.assistant;
+
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class Brain {
+              public interface Callback {
+                  void onAction(String action, String param, String reply);
+                  void onError(String message);
+              }
+
+              // Si tu as une erreur 404, change ce nom par un modele "Flash" liste dans Google AI Studio.
+              private static final String MODEL = "gemini-flash-latest";
+
+              private static final String PROMPT =
+                  "Tu es Echo, un assistant vocal pour telephone Android. "
+                  + "Comprends la demande de l'utilisateur (francais ou anglais) et reponds UNIQUEMENT "
+                  + "avec un objet JSON de la forme {\"action\":\"...\",\"param\":\"...\",\"reply\":\"...\"}. "
+                  + "Actions possibles : "
+                  + "open_app (param = nom de l'application), "
+                  + "click (param = texte a cliquer a l'ecran), "
+                  + "scroll_down, scroll_up, home, back, recent, "
+                  + "search (param = recherche web), "
+                  + "website (param = adresse du site), "
+                  + "maps (param = lieu), "
+                  + "alarm (param = heure au format HH:MM en 24h), "
+                  + "call (param = numero de telephone en chiffres), "
+                  + "remember (param = information a retenir sur l'utilisateur), "
+                  + "recall (rappeler ce que tu sais de l'utilisateur), "
+                  + "accessibility_settings, "
+                  + "say (simple conversation ou question, param vide). "
+                  + "Le champ reply est une phrase courte a dire a voix haute, dans la langue de l'utilisateur. "
+                  + "Pour une question ou une discussion, utilise l'action say et mets la reponse dans reply. "
+                  + "Si la demande est impossible avec ces actions, utilise say et explique brievement.";
+
+              public static void ask(final String key, final String userText, final Callback cb) {
+                  new Thread(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          URL url = new URL(
+                              "https://generativelanguage.googleapis.com/v1beta/models/"
+                              + MODEL + ":generateContent");
+
+                          conn = (HttpURLConnection) url.openConnection();
+                          conn.setRequestMethod("POST");
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          conn.setRequestProperty("x-goog-api-key", key);
+                          conn.setConnectTimeout(10000);
+                          conn.setReadTimeout(20000);
+                          conn.setDoOutput(true);
+
+                          JSONObject system = new JSONObject().put("parts",
+                              new JSONArray().put(new JSONObject().put("text", PROMPT)));
+
+                          JSONObject user = new JSONObject()
+                              .put("role", "user")
+                              .put("parts", new JSONArray().put(
+                                  new JSONObject().put("text", userText)));
+
+                          JSONObject config = new JSONObject()
+                              .put("responseMimeType", "application/json")
+                              .put("temperature", 0.2);
+
+                          JSONObject body = new JSONObject()
+                              .put("systemInstruction", system)
+                              .put("contents", new JSONArray().put(user))
+                              .put("generationConfig", config);
+
+                          try (OutputStream out = conn.getOutputStream()) {
+                              out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                          }
+
+                          int code = conn.getResponseCode();
+                          InputStream stream = code < 400
+                              ? conn.getInputStream()
+                              : conn.getErrorStream();
+
+                          StringBuilder raw = new StringBuilder();
+                          if (stream != null) {
+                              BufferedReader reader = new BufferedReader(
+                                  new InputStreamReader(stream, StandardCharsets.UTF_8));
+                              String line;
+                              while ((line = reader.readLine()) != null) raw.append(line);
+                              reader.close();
+                          }
+
+                          if (code != 200) {
+                              cb.onError("Erreur " + code);
+                              return;
+                          }
+
+                          String text = new JSONObject(raw.toString())
+                              .getJSONArray("candidates")
+                              .getJSONObject(0)
+                              .getJSONObject("content")
+                              .getJSONArray("parts")
+                              .getJSONObject(0)
+                              .getString("text")
+                              .trim();
+
+                          if (text.startsWith("```")) {
+                              text = text.replaceAll("^```[a-zA-Z]*", "")
+                                         .replaceAll("```$", "")
+                                         .trim();
+                          }
+
+                          JSONObject result = new JSONObject(text);
+                          cb.onAction(
+                              result.optString("action", "say"),
+                              result.optString("param", ""),
+                              result.optString("reply", ""));
+
+                      } catch (Exception error) {
+                          cb.onError(String.valueOf(error.getMessage()));
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }).start();
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/echo/assistant/MainActivity.java <<'EOF'
           package com.echo.assistant;
 
@@ -228,33 +364,44 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.provider.AlarmClock;
           import android.provider.Settings;
           import android.speech.RecognitionListener;
           import android.speech.RecognizerIntent;
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
+          import android.text.InputType;
           import android.view.Gravity;
           import android.widget.Button;
+          import android.widget.EditText;
           import android.widget.LinearLayout;
+          import android.widget.ScrollView;
           import android.widget.TextView;
           import java.util.ArrayList;
+          import java.util.List;
           import java.util.Locale;
 
           public class MainActivity extends Activity {
               private TextView status;
               private Button startButton;
+              private EditText keyField;
               private SpeechRecognizer speech;
               private TextToSpeech voice;
               private SharedPreferences memory;
+              private final Handler handler = new Handler(Looper.getMainLooper());
               private boolean active = false;
               private boolean english = false;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+
+                  memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
 
                   LinearLayout screen = new LinearLayout(this);
                   screen.setOrientation(LinearLayout.VERTICAL);
@@ -295,15 +442,39 @@ jobs:
                   accessibility.setOnClickListener(v ->
                       startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
+                  keyField = new EditText(this);
+                  keyField.setSingleLine(true);
+                  keyField.setInputType(
+                      InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  updateKeyHint();
+
+                  Button saveKey = new Button(this);
+                  saveKey.setText("Enregistrer la clé Gemini");
+                  saveKey.setOnClickListener(v -> {
+                      String typed = keyField.getText().toString().trim();
+                      if (typed.isEmpty()) {
+                          say(english ? "Paste your key first." : "Colle d'abord ta clé.");
+                          return;
+                      }
+                      memory.edit().putString("gemini_key", typed).apply();
+                      keyField.setText("");
+                      updateKeyHint();
+                      say(english ? "Key saved." : "Clé enregistrée.");
+                  });
+
                   screen.addView(title);
                   screen.addView(status);
                   screen.addView(startButton);
                   screen.addView(french);
                   screen.addView(englishButton);
                   screen.addView(accessibility);
-                  setContentView(screen);
+                  screen.addView(keyField);
+                  screen.addView(saveKey);
 
-                  memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  scroll.addView(screen);
+                  setContentView(scroll);
 
                   voice = new TextToSpeech(this, result -> {
                       if (result == TextToSpeech.SUCCESS) {
@@ -318,6 +489,13 @@ jobs:
                   }
 
                   setupSpeech();
+              }
+
+              private void updateKeyHint() {
+                  boolean saved = !memory.getString("gemini_key", "").isEmpty();
+                  keyField.setHint(saved
+                      ? "Clé enregistrée (colle une nouvelle clé pour la remplacer)"
+                      : "Colle ta clé Gemini ici");
               }
 
               private void setupSpeech() {
@@ -336,7 +514,7 @@ jobs:
                       public void onEvent(int eventType, Bundle params) {}
 
                       public void onError(int error) {
-                          if (active) listen();
+                          if (active) handler.postDelayed(() -> listen(), 400);
                       }
 
                       public void onResults(Bundle results) {
@@ -368,6 +546,7 @@ jobs:
                       say(english ? "Echo is ready." : "Echo est prêt.");
                       listen();
                   } else {
+                      handler.removeCallbacksAndMessages(null);
                       speech.stopListening();
                       status.setText(english ? "Echo is stopped." : "Echo est arrêté.");
                   }
@@ -413,8 +592,101 @@ jobs:
 
                   if (said.isEmpty()) {
                       say(english ? "Yes, I am listening." : "Oui, je t'écoute.");
+                      return;
+                  }
 
-                  } else if (has(said, "ouvre whatsapp", "open whatsapp")) {
+                  final String request = said;
+                  String key = memory.getString("gemini_key", "");
+
+                  if (key.isEmpty()) {
+                      localCommand(request);
+                      return;
+                  }
+
+                  status.setText(english ? "Thinking..." : "Je réfléchis...");
+
+                  String note = memory.getString("note", "");
+                  String text = note.isEmpty()
+                      ? request
+                      : request + "\n(Infos mémorisées sur l'utilisateur : " + note + ")";
+
+                  Brain.ask(key, text, new Brain.Callback() {
+                      public void onAction(String action, String param, String reply) {
+                          runOnUiThread(() -> execute(action, param, reply));
+                      }
+
+                      public void onError(String message) {
+                          runOnUiThread(() -> localCommand(request));
+                      }
+                  });
+              }
+
+              private void execute(String action, String param, String reply) {
+                  switch (action) {
+                      case "open_app":
+                          openAppByName(param);
+                          break;
+                      case "click":
+                          accessibility(EchoAccessibilityService.clickText(param));
+                          break;
+                      case "scroll_down":
+                          accessibility(EchoAccessibilityService.scroll(true));
+                          break;
+                      case "scroll_up":
+                          accessibility(EchoAccessibilityService.scroll(false));
+                          break;
+                      case "home":
+                          accessibility(EchoAccessibilityService.home());
+                          break;
+                      case "back":
+                          accessibility(EchoAccessibilityService.back());
+                          break;
+                      case "recent":
+                          accessibility(EchoAccessibilityService.recent());
+                          break;
+                      case "search":
+                          search(param);
+                          break;
+                      case "website":
+                          openWebsite(param);
+                          break;
+                      case "maps":
+                          mapSearch(param);
+                          break;
+                      case "alarm":
+                          setAlarm(param);
+                          break;
+                      case "call":
+                          dial(param);
+                          break;
+                      case "remember":
+                          remember(param);
+                          say(reply.isEmpty()
+                              ? (english ? "I will remember that." : "C'est retenu.")
+                              : reply);
+                          break;
+                      case "recall":
+                          say(memory.getString(
+                              "note",
+                              english
+                                  ? "I do not know anything about you yet."
+                                  : "Je ne connais encore aucune information sur toi."));
+                          break;
+                      case "accessibility_settings":
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                          break;
+                      default:
+                          say(reply.isEmpty()
+                              ? (english
+                                  ? "I do not understand that command yet."
+                                  : "Je n'ai pas encore compris cette commande.")
+                              : reply);
+                          break;
+                  }
+              }
+
+              private void localCommand(String said) {
+                  if (has(said, "ouvre whatsapp", "open whatsapp")) {
                       openApp("com.whatsapp", "WhatsApp");
 
                   } else if (has(said, "ouvre youtube", "open youtube")) {
@@ -459,7 +731,7 @@ jobs:
                       search(said.substring(7));
 
                   } else if (said.startsWith("va sur ")) {
-                      openWebsite(said.substring(6));
+                      openWebsite(said.substring(7));
 
                   } else if (said.startsWith("go to ")) {
                       openWebsite(said.substring(6));
@@ -471,7 +743,7 @@ jobs:
                       mapSearch(said.substring(12));
 
                   } else if (has(said, "crée une alarme", "set an alarm")) {
-                      setAlarm();
+                      setAlarm("");
 
                   } else if (said.startsWith("appelle ")) {
                       dial(said.substring(8));
@@ -480,12 +752,12 @@ jobs:
                       dial(said.substring(5));
 
                   } else if (said.startsWith("retiens ")) {
-                      memory.edit().putString("note", said.substring(8)).apply();
+                      remember(said.substring(8));
                       say(english ? "I will remember that." : "C'est retenu.");
 
                   } else if (said.startsWith("remember ")) {
-                      memory.edit().putString("note", said.substring(9)).apply();
-                      say("I will remember that.");
+                      remember(said.substring(9));
+                      say(english ? "I will remember that." : "C'est retenu.");
 
                   } else if (has(said,
                       "que sais tu de moi",
@@ -508,6 +780,12 @@ jobs:
 
               private boolean has(String text, String french, String englishText) {
                   return text.contains(french) || text.contains(englishText);
+              }
+
+              private void remember(String info) {
+                  String old = memory.getString("note", "");
+                  String all = old.isEmpty() ? info : old + "; " + info;
+                  memory.edit().putString("note", all).apply();
               }
 
               private void accessibility(boolean done) {
@@ -535,14 +813,77 @@ jobs:
                   say(english ? "Opening " + appName : "J'ouvre " + appName);
               }
 
+              private void openAppByName(String name) {
+                  String wanted = name.toLowerCase(Locale.ROOT).trim();
+
+                  if (wanted.isEmpty()) {
+                      say(english ? "Which app?" : "Quelle application ?");
+                      return;
+                  }
+
+                  PackageManager pm = getPackageManager();
+                  Intent main = new Intent(Intent.ACTION_MAIN);
+                  main.addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+
+                  ResolveInfo found = null;
+
+                  for (ResolveInfo info : apps) {
+                      String label = info.loadLabel(pm).toString().toLowerCase(Locale.ROOT);
+                      if (label.equals(wanted)) {
+                          found = info;
+                          break;
+                      }
+                  }
+
+                  if (found == null) {
+                      for (ResolveInfo info : apps) {
+                          String label = info.loadLabel(pm).toString().toLowerCase(Locale.ROOT);
+                          if (label.contains(wanted)
+                                  || (label.length() > 2 && wanted.contains(label))) {
+                              found = info;
+                              break;
+                          }
+                      }
+                  }
+
+                  if (found == null) {
+                      say(name + (english
+                          ? " is not installed."
+                          : " n'est pas installé."));
+                      return;
+                  }
+
+                  Intent launch =
+                      pm.getLaunchIntentForPackage(found.activityInfo.packageName);
+
+                  if (launch == null) {
+                      say(name + (english
+                          ? " cannot be opened."
+                          : " ne peut pas être ouvert."));
+                      return;
+                  }
+
+                  startActivity(launch);
+                  say(english ? "Opening " + name : "J'ouvre " + name);
+              }
+
               private void search(String text) {
-                  Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
-                  intent.putExtra(SearchManager.QUERY, text);
-                  startActivity(intent);
-                  say(english ? "Searching " + text : "Je cherche " + text);
+                  try {
+                      Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
+                      intent.putExtra(SearchManager.QUERY, text);
+                      startActivity(intent);
+                      say(english ? "Searching " + text : "Je cherche " + text);
+                  } catch (Exception error) {
+                      say(english
+                          ? "I cannot search right now."
+                          : "Je ne peux pas chercher pour le moment.");
+                  }
               }
 
               private void openWebsite(String address) {
+                  address = address.trim();
+
                   if (!address.startsWith("http")) {
                       address = "https://" + address;
                   }
@@ -562,18 +903,51 @@ jobs:
               }
 
               private void mapSearch(String place) {
-                  Uri map = Uri.parse("geo:0,0?q=" + Uri.encode(place));
-                  startActivity(new Intent(Intent.ACTION_VIEW, map));
-                  say(english ? "Opening Maps." : "J'ouvre Maps.");
+                  try {
+                      Uri map = Uri.parse("geo:0,0?q=" + Uri.encode(place));
+                      startActivity(new Intent(Intent.ACTION_VIEW, map));
+                      say(english ? "Opening Maps." : "J'ouvre Maps.");
+                  } catch (Exception error) {
+                      say(english
+                          ? "I cannot open Maps."
+                          : "Je ne peux pas ouvrir Maps.");
+                  }
               }
 
-              private void setAlarm() {
+              private void setAlarm(String time) {
                   Intent alarm = new Intent(AlarmClock.ACTION_SET_ALARM);
                   alarm.putExtra(AlarmClock.EXTRA_MESSAGE, "Echo");
-                  startActivity(alarm);
-                  say(english
-                      ? "Choose the alarm time."
-                      : "Choisis maintenant l'heure de l'alarme.");
+
+                  boolean precise = false;
+
+                  try {
+                      String[] parts = time.trim().split("[:hH]");
+                      int hour = Integer.parseInt(parts[0].trim());
+                      int minutes = (parts.length > 1 && !parts[1].trim().isEmpty())
+                          ? Integer.parseInt(parts[1].trim())
+                          : 0;
+
+                      alarm.putExtra(AlarmClock.EXTRA_HOUR, hour);
+                      alarm.putExtra(AlarmClock.EXTRA_MINUTES, minutes);
+                      alarm.putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+                      precise = true;
+                  } catch (Exception ignored) {
+                  }
+
+                  try {
+                      startActivity(alarm);
+                      if (precise) {
+                          say(english ? "Alarm set." : "Alarme créée.");
+                      } else {
+                          say(english
+                              ? "Choose the alarm time."
+                              : "Choisis maintenant l'heure de l'alarme.");
+                      }
+                  } catch (Exception error) {
+                      say(english
+                          ? "I cannot set the alarm."
+                          : "Je ne peux pas créer l'alarme.");
+                  }
               }
 
               private void dial(String number) {
@@ -603,6 +977,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
                   if (speech != null) speech.destroy();
                   if (voice != null) voice.shutdown();
                   super.onDestroy();
@@ -619,5 +994,5 @@ jobs:
       - name: Save Echo APK
         uses: actions/upload-artifact@v4
         with:
-          name: Echo-APK-v3
+          name: Echo-APK-v4
           path: app/build/outputs/apk/debug/app-debug.apk
