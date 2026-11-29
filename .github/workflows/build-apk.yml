@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-            - name: Install Java 17
+      - name: Install Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -104,7 +104,6 @@ jobs:
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
           import android.view.Gravity;
-          import android.view.View;
           import android.widget.Button;
           import android.widget.LinearLayout;
           import android.widget.TextView;
@@ -134,7 +133,7 @@ jobs:
                   title.setGravity(Gravity.CENTER);
 
                   status = new TextView(this);
-                  status.setText("Appuie sur Activer Echo, puis dis « Echo ».");
+                  status.setText("Appuie sur Activer Echo, puis dis Echo.");
                   status.setTextSize(18);
                   status.setGravity(Gravity.CENTER);
                   status.setPadding(0, 40, 0, 40);
@@ -150,42 +149,65 @@ jobs:
 
                   memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
                   voice = new TextToSpeech(this, ok -> {
-                      if (ok == TextToSpeech.SUCCESS) voice.setLanguage(Locale.FRENCH);
+                      if (ok == TextToSpeech.SUCCESS) {
+                          voice.setLanguage(Locale.FRENCH);
+                      }
                   });
 
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
                       requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
                   }
+
                   setupSpeech();
               }
 
               private void setupSpeech() {
                   speech = SpeechRecognizer.createSpeechRecognizer(this);
+
                   speech.setRecognitionListener(new RecognitionListener() {
-                      public void onReadyForSpeech(Bundle b) { status.setText("Echo écoute..."); }
+                      public void onReadyForSpeech(Bundle b) {
+                          status.setText("Echo écoute...");
+                      }
+
                       public void onBeginningOfSpeech() {}
                       public void onRmsChanged(float v) {}
                       public void onBufferReceived(byte[] b) {}
                       public void onEndOfSpeech() {}
-                      public void onError(int e) { if (active) listen(); }
                       public void onPartialResults(Bundle b) {}
                       public void onEvent(int a, Bundle b) {}
 
+                      public void onError(int error) {
+                          if (active) {
+                              listen();
+                          }
+                      }
+
                       public void onResults(Bundle results) {
-                          ArrayList<String> words = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                          if (words != null && !words.isEmpty()) command(words.get(0));
-                          if (active) listen();
+                          ArrayList<String> words =
+                              results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+
+                          if (words != null && !words.isEmpty()) {
+                              command(words.get(0));
+                          }
+
+                          if (active) {
+                              listen();
+                          }
                       }
                   });
               }
 
               private void toggleEcho() {
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
                       requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
                       return;
                   }
+
                   active = !active;
                   button.setText(active ? "Arrêter Echo" : "Activer Echo");
+
                   if (active) {
                       say("Echo est prêt.");
                       listen();
@@ -196,10 +218,23 @@ jobs:
               }
 
               private void listen() {
-                  if (!active) return;
-                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fr-FR");
-                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  if (!active) {
+                      return;
+                  }
+
+                  Intent intent =
+                      new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_LANGUAGE,
+                      "fr-FR"
+                  );
+
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                      RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                  );
+
                   speech.startListening(intent);
               }
 
@@ -207,7 +242,10 @@ jobs:
                   String said = text.toLowerCase(Locale.FRENCH).trim();
                   status.setText("Tu as dit : " + text);
 
-                  if (said.startsWith("echo")) said = said.substring(4).trim();
+                  if (said.startsWith("echo")) {
+                      said = said.substring(4).trim();
+                  }
+
                   if (said.isEmpty()) {
                       say("Oui, je t'écoute.");
                   } else if (said.contains("ouvre whatsapp")) {
@@ -222,16 +260,22 @@ jobs:
                       memory.edit().putString("note", said.substring(8)).apply();
                       say("C'est retenu.");
                   } else if (said.contains("que sais tu de moi")) {
-                      say(memory.getString("note", "Je ne connais encore aucune information sur toi."));
+                      say(memory.getString(
+                          "note",
+                          "Je ne connais encore aucune information sur toi."
+                      ));
                   } else {
                       say("Je n'ai pas encore compris cette commande.");
                   }
               }
 
               private void openApp(String packageName, String appName) {
-                  Intent open = getPackageManager().getLaunchIntentForPackage(packageName);
-                  if (open == null) say(appName + " n'est pas installé.");
-                  else {
+                  Intent open =
+                      getPackageManager().getLaunchIntentForPackage(packageName);
+
+                  if (open == null) {
+                      say(appName + " n'est pas installé.");
+                  } else {
                       say("J'ouvre " + appName);
                       startActivity(open);
                   }
@@ -255,8 +299,14 @@ jobs:
 
               @Override
               protected void onDestroy() {
-                  if (speech != null) speech.destroy();
-                  if (voice != null) voice.shutdown();
+                  if (speech != null) {
+                      speech.destroy();
+                  }
+
+                  if (voice != null) {
+                      voice.shutdown();
+                  }
+
                   super.onDestroy();
               }
           }
