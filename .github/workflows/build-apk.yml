@@ -20,7 +20,7 @@ jobs:
           java-version: "17"
 
       - name: Extract Echo project
-        run: unzip -q Echo.zip -d source
+        run: unzip -q EchoProject.zip -d source
 
       - name: Build Android application
         shell: bash
