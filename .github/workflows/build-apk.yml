@@ -60,8 +60,8 @@ jobs:
                   applicationId 'com.echo.assistant'
                   minSdk 26
                   targetSdk 35
-                  versionCode 4
-                  versionName '4.0'
+                  versionCode 5
+                  versionName '5.0'
               }
 
               compileOptions {
@@ -93,12 +93,22 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
               <queries>
                   <intent>
                       <action android:name="android.intent.action.MAIN" />
                       <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
                   </intent>
                   <package android:name="com.whatsapp" />
                   <package android:name="com.google.android.youtube" />
@@ -120,6 +130,11 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".EchoService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
 
                   <service
                       android:name=".EchoAccessibilityService"
@@ -355,19 +370,26 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/echo/assistant/MainActivity.java <<'EOF'
+          cat > app/src/main/java/com/echo/assistant/EchoService.java <<'EOF'
           package com.echo.assistant;
 
-          import android.Manifest;
-          import android.app.Activity;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
           import android.app.SearchManager;
+          import android.app.Service;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.content.pm.ResolveInfo;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.PixelFormat;
           import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
+          import android.os.IBinder;
           import android.os.Looper;
           import android.provider.AlarmClock;
           import android.provider.Settings;
@@ -375,235 +397,379 @@ jobs:
           import android.speech.RecognizerIntent;
           import android.speech.SpeechRecognizer;
           import android.speech.tts.TextToSpeech;
-          import android.text.InputType;
+          import android.speech.tts.UtteranceProgressListener;
           import android.view.Gravity;
-          import android.widget.Button;
-          import android.widget.EditText;
-          import android.widget.LinearLayout;
-          import android.widget.ScrollView;
-          import android.widget.TextView;
+          import android.view.View;
+          import android.view.WindowManager;
           import java.util.ArrayList;
           import java.util.List;
           import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
 
-          public class MainActivity extends Activity {
-              private TextView status;
-              private Button startButton;
-              private EditText keyField;
+          public class EchoService extends Service {
+
+              public interface StatusListener {
+                  void onStatus(String text);
+              }
+
+              public static volatile boolean running = false;
+              public static StatusListener listener;
+              public static String lastStatus = "";
+
+              private static final String CHANNEL = "echo_listening";
+              private static final int NOTIFICATION_ID = 1;
+
+              // Accepte plusieurs façons dont Android peut comprendre le mot "Echo".
+              private static final Pattern WAKE = Pattern.compile(
+                  "(?<![\\p{L}])(echo|écho|éco|eco|ecco|ekko|eko|ekho|hecho)(?![\\p{L}])");
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
               private SpeechRecognizer speech;
               private TextToSpeech voice;
               private SharedPreferences memory;
-              private final Handler handler = new Handler(Looper.getMainLooper());
-              private boolean active = false;
-              private boolean english = false;
+              private WindowManager windowManager;
+              private View overlay;
+
+              private boolean voiceReady = false;
+              private boolean speaking = false;
+              private boolean isListening = false;
+              private String pendingSay = null;
+              private long awakeUntil = 0;
+
+              private final Runnable listenRunnable = () -> listen();
+
+              private final Runnable speakWatchdog = () -> {
+                  speaking = false;
+                  restartListening(300);
+              };
 
               @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
 
                   memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
-
-                  LinearLayout screen = new LinearLayout(this);
-                  screen.setOrientation(LinearLayout.VERTICAL);
-                  screen.setGravity(Gravity.CENTER);
-                  screen.setPadding(42, 42, 42, 42);
-
-                  TextView title = new TextView(this);
-                  title.setText("Echo");
-                  title.setTextSize(34);
-                  title.setGravity(Gravity.CENTER);
-
-                  status = new TextView(this);
-                  status.setText("Appuie sur Activer Echo.");
-                  status.setTextSize(17);
-                  status.setGravity(Gravity.CENTER);
-                  status.setPadding(0, 32, 0, 32);
-
-                  startButton = new Button(this);
-                  startButton.setText("Activer Echo");
-                  startButton.setOnClickListener(v -> toggleEcho());
-
-                  Button french = new Button(this);
-                  french.setText("Français");
-                  french.setOnClickListener(v -> {
-                      english = false;
-                      say("Mode français activé.");
-                  });
-
-                  Button englishButton = new Button(this);
-                  englishButton.setText("English");
-                  englishButton.setOnClickListener(v -> {
-                      english = true;
-                      say("English mode enabled.");
-                  });
-
-                  Button accessibility = new Button(this);
-                  accessibility.setText("Activer le contrôle Android");
-                  accessibility.setOnClickListener(v ->
-                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-
-                  keyField = new EditText(this);
-                  keyField.setSingleLine(true);
-                  keyField.setInputType(
-                      InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                  updateKeyHint();
-
-                  Button saveKey = new Button(this);
-                  saveKey.setText("Enregistrer la clé Gemini");
-                  saveKey.setOnClickListener(v -> {
-                      String typed = keyField.getText().toString().trim();
-                      if (typed.isEmpty()) {
-                          say(english ? "Paste your key first." : "Colle d'abord ta clé.");
-                          return;
-                      }
-                      memory.edit().putString("gemini_key", typed).apply();
-                      keyField.setText("");
-                      updateKeyHint();
-                      say(english ? "Key saved." : "Clé enregistrée.");
-                  });
-
-                  screen.addView(title);
-                  screen.addView(status);
-                  screen.addView(startButton);
-                  screen.addView(french);
-                  screen.addView(englishButton);
-                  screen.addView(accessibility);
-                  screen.addView(keyField);
-                  screen.addView(saveKey);
-
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.setFillViewport(true);
-                  scroll.addView(screen);
-                  setContentView(scroll);
+                  createChannel();
 
                   voice = new TextToSpeech(this, result -> {
                       if (result == TextToSpeech.SUCCESS) {
-                          voice.setLanguage(Locale.FRENCH);
+                          voiceReady = true;
+                          voice.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override
+                              public void onStart(String utteranceId) {
+                              }
+
+                              @Override
+                              public void onDone(String utteranceId) {
+                                  handler.post(() -> speechFinished());
+                              }
+
+                              @Override
+                              public void onError(String utteranceId) {
+                                  handler.post(() -> speechFinished());
+                              }
+                          });
+
+                          if (pendingSay != null) {
+                              String message = pendingSay;
+                              pendingSay = null;
+                              say(message);
+                          }
                       }
                   });
+              }
 
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          != PackageManager.PERMISSION_GRANTED) {
-                      requestPermissions(
-                          new String[]{Manifest.permission.RECORD_AUDIO}, 10);
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && "STOP".equals(intent.getAction())) {
+                      stopForeground(true);
+                      stopSelf();
+                      return START_NOT_STICKY;
                   }
 
-                  setupSpeech();
+                  try {
+                      goForeground();
+                  } catch (Exception error) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  if (!running) {
+                      running = true;
+
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                          setStatus("La reconnaissance vocale Google n'est pas disponible sur ce téléphone.");
+                          stopForeground(true);
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+
+                      createRecognizer();
+                      addOverlay();
+
+                      say(isEnglish()
+                          ? "Echo is ready. Say Echo, then your command."
+                          : "Echo est prêt. Dis Echo, puis ta commande.");
+                  }
+
+                  return START_STICKY;
               }
 
-              private void updateKeyHint() {
-                  boolean saved = !memory.getString("gemini_key", "").isEmpty();
-                  keyField.setHint(saved
-                      ? "Clé enregistrée (colle une nouvelle clé pour la remplacer)"
-                      : "Colle ta clé Gemini ici");
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  handler.removeCallbacksAndMessages(null);
+
+                  if (speech != null) {
+                      try {
+                          speech.destroy();
+                      } catch (Exception ignored) {
+                      }
+                  }
+
+                  if (voice != null) voice.shutdown();
+                  removeOverlay();
+                  setStatus("Echo est arrêté.");
+                  super.onDestroy();
               }
 
-              private void setupSpeech() {
+              // ---------- Service au premier plan ----------
+
+              private void createChannel() {
+                  NotificationChannel channel = new NotificationChannel(
+                      CHANNEL, "Echo", NotificationManager.IMPORTANCE_LOW);
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  if (manager != null) manager.createNotificationChannel(channel);
+              }
+
+              private void goForeground() {
+                  Intent open = new Intent(this, MainActivity.class);
+                  PendingIntent openPending = PendingIntent.getActivity(
+                      this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+
+                  Intent stop = new Intent(this, EchoService.class);
+                  stop.setAction("STOP");
+                  PendingIntent stopPending = PendingIntent.getService(
+                      this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+
+                  Notification notification = new Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Echo")
+                      .setContentText(isEnglish()
+                          ? "Listening. Say Echo, then your command."
+                          : "Echo écoute. Dis Echo, puis ta commande.")
+                      .setContentIntent(openPending)
+                      .setOngoing(true)
+                      .addAction(new Notification.Action.Builder(
+                          android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending).build())
+                      .build();
+
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(
+                          NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification);
+                  }
+              }
+
+              // Une fenêtre invisible de 1 pixel permet à Echo d'ouvrir des applications
+              // même quand sa propre fenêtre n'est pas affichée.
+              private void addOverlay() {
+                  if (overlay != null) return;
+                  if (!Settings.canDrawOverlays(this)) return;
+
+                  try {
+                      windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      overlay = new View(this);
+
+                      WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                          1,
+                          1,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                              | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT);
+                      params.gravity = Gravity.TOP | Gravity.START;
+
+                      windowManager.addView(overlay, params);
+                  } catch (Exception error) {
+                      overlay = null;
+                  }
+              }
+
+              private void removeOverlay() {
+                  if (overlay != null && windowManager != null) {
+                      try {
+                          windowManager.removeView(overlay);
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  overlay = null;
+              }
+
+              // ---------- Écoute ----------
+
+              private boolean isEnglish() {
+                  return memory.getBoolean("english", false);
+              }
+
+              private void setStatus(String text) {
+                  lastStatus = text;
+                  StatusListener current = listener;
+                  if (current != null) current.onStatus(text);
+              }
+
+              private void createRecognizer() {
+                  if (speech != null) {
+                      try {
+                          speech.destroy();
+                      } catch (Exception ignored) {
+                      }
+                  }
+
+                  isListening = false;
                   speech = SpeechRecognizer.createSpeechRecognizer(this);
 
                   speech.setRecognitionListener(new RecognitionListener() {
-                      public void onReadyForSpeech(Bundle b) {
-                          status.setText(english ? "Echo is listening..." : "Echo écoute...");
-                      }
-
+                      public void onReadyForSpeech(Bundle params) {}
                       public void onBeginningOfSpeech() {}
-                      public void onRmsChanged(float value) {}
+                      public void onRmsChanged(float rmsdB) {}
                       public void onBufferReceived(byte[] buffer) {}
                       public void onEndOfSpeech() {}
-                      public void onPartialResults(Bundle results) {}
+                      public void onPartialResults(Bundle partialResults) {}
                       public void onEvent(int eventType, Bundle params) {}
 
                       public void onError(int error) {
-                          if (active) handler.postDelayed(() -> listen(), 400);
+                          isListening = false;
+                          int delay = 400;
+
+                          if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                              setStatus("Autorise le micro pour Echo dans les réglages du téléphone.");
+                              stopForeground(true);
+                              stopSelf();
+                              return;
+                          }
+
+                          if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                                  || error == SpeechRecognizer.ERROR_CLIENT) {
+                              createRecognizer();
+                              delay = 800;
+                          } else if (error == SpeechRecognizer.ERROR_NETWORK
+                                  || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                                  || error == SpeechRecognizer.ERROR_SERVER) {
+                              delay = 2000;
+                          }
+
+                          restartListening(delay);
                       }
 
                       public void onResults(Bundle results) {
-                          ArrayList<String> words =
-                              results.getStringArrayList(
-                                  SpeechRecognizer.RESULTS_RECOGNITION);
+                          isListening = false;
 
-                          if (words != null && !words.isEmpty()) {
-                              command(words.get(0));
-                          }
+                          ArrayList<String> words = results.getStringArrayList(
+                              SpeechRecognizer.RESULTS_RECOGNITION);
 
-                          if (active) listen();
+                          handleResults(words);
+                          restartListening(300);
                       }
                   });
               }
 
-              private void toggleEcho() {
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          != PackageManager.PERMISSION_GRANTED) {
-                      requestPermissions(
-                          new String[]{Manifest.permission.RECORD_AUDIO}, 10);
-                      return;
-                  }
-
-                  active = !active;
-                  startButton.setText(active ? "Arrêter Echo" : "Activer Echo");
-
-                  if (active) {
-                      say(english ? "Echo is ready." : "Echo est prêt.");
-                      listen();
-                  } else {
-                      handler.removeCallbacksAndMessages(null);
-                      speech.stopListening();
-                      status.setText(english ? "Echo is stopped." : "Echo est arrêté.");
-                  }
+              private void restartListening(long delay) {
+                  handler.removeCallbacks(listenRunnable);
+                  handler.postDelayed(listenRunnable, delay);
               }
 
               private void listen() {
-                  if (!active) return;
+                  if (!running || speaking || isListening || speech == null) return;
 
-                  Intent intent =
-                      new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  addOverlay();
 
-                  intent.putExtra(
-                      RecognizerIntent.EXTRA_LANGUAGE,
-                      english ? "en-US" : "fr-FR");
-
+                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                   intent.putExtra(
                       RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                       RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_LANGUAGE,
+                      isEnglish() ? "en-US" : "fr-FR");
+                  intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+                  intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
 
-                  speech.startListening(intent);
+                  isListening = true;
+
+                  try {
+                      speech.startListening(intent);
+                  } catch (Exception error) {
+                      isListening = false;
+                      restartListening(1000);
+                  }
               }
 
-              private void command(String spoken) {
-                  String said = spoken.toLowerCase(Locale.ROOT).trim();
+              // ---------- Mot de réveil, comme Siri ----------
 
-                  said = said
-                      .replace("écho", "echo")
-                      .replace("éco", "echo")
-                      .replace("eco", "echo");
+              private void handleResults(ArrayList<String> words) {
+                  if (words == null || words.isEmpty()) return;
 
-                  status.setText("Tu as dit : " + spoken);
+                  String request = null;
 
-                  int wake = said.indexOf("echo");
+                  // On regarde toutes les propositions de reconnaissance, pas seulement la première.
+                  for (String word : words) {
+                      String normal = word.toLowerCase(Locale.ROOT).trim();
+                      Matcher matcher = WAKE.matcher(normal);
 
-                  if (wake < 0) {
-                      say(english
-                          ? "Start the command with Echo."
-                          : "Commence la commande par Echo.");
+                      if (matcher.find()) {
+                          request = normal.substring(matcher.end())
+                              .replaceAll("^[\\s,.:;!?-]+", "")
+                              .trim();
+                          break;
+                      }
+                  }
+
+                  boolean awake = System.currentTimeMillis() < awakeUntil;
+
+                  if (request == null) {
+                      // Pas de mot de réveil et Echo n'attend pas de commande : on ignore, sans parler.
+                      if (!awake) return;
+                      request = words.get(0).toLowerCase(Locale.ROOT).trim();
+                  }
+
+                  setStatus("Tu as dit : " + words.get(0));
+
+                  if (request.isEmpty()) {
+                      // "Echo" seul : Echo attend la commande pendant 8 secondes, sans redire "Echo".
+                      awakeUntil = System.currentTimeMillis() + 8000;
+                      say(isEnglish() ? "Yes?" : "Oui ?");
                       return;
                   }
 
-                  said = said.substring(wake + 4).trim();
+                  awakeUntil = 0;
+                  process(request);
+              }
 
-                  if (said.isEmpty()) {
-                      say(english ? "Yes, I am listening." : "Oui, je t'écoute.");
-                      return;
-                  }
-
-                  final String request = said;
+              private void process(final String request) {
                   String key = memory.getString("gemini_key", "");
 
                   if (key.isEmpty()) {
-                      localCommand(request);
+                      if (!localCommand(request)) {
+                          say(isEnglish()
+                              ? "I did not understand. Add your Gemini key in the app to understand anything."
+                              : "Je n'ai pas compris. Ajoute ta clé Gemini dans l'app pour tout comprendre.");
+                      }
                       return;
                   }
 
-                  status.setText(english ? "Thinking..." : "Je réfléchis...");
+                  setStatus(isEnglish() ? "Thinking..." : "Je réfléchis...");
 
                   String note = memory.getString("note", "");
                   String text = note.isEmpty()
@@ -612,13 +778,74 @@ jobs:
 
                   Brain.ask(key, text, new Brain.Callback() {
                       public void onAction(String action, String param, String reply) {
-                          runOnUiThread(() -> execute(action, param, reply));
+                          handler.post(() -> execute(action, param, reply));
                       }
 
                       public void onError(String message) {
-                          runOnUiThread(() -> localCommand(request));
+                          handler.post(() -> {
+                              if (!localCommand(request)) {
+                                  say(isEnglish()
+                                      ? "I could not reach Gemini. " + message
+                                      : "Je n'ai pas pu joindre Gemini. " + message);
+                              }
+                          });
                       }
                   });
+              }
+
+              // ---------- Voix ----------
+
+              private void say(String message) {
+                  setStatus(message);
+
+                  if (!voiceReady) {
+                      pendingSay = message;
+                      restartListening(500);
+                      return;
+                  }
+
+                  handler.removeCallbacks(listenRunnable);
+                  speaking = true;
+
+                  if (isListening && speech != null) {
+                      try {
+                          speech.cancel();
+                      } catch (Exception ignored) {
+                      }
+                      isListening = false;
+                  }
+
+                  voice.setLanguage(isEnglish() ? Locale.US : Locale.FRENCH);
+
+                  int result = voice.speak(
+                      message, TextToSpeech.QUEUE_FLUSH, null, "echo" + System.nanoTime());
+
+                  handler.removeCallbacks(speakWatchdog);
+
+                  if (result == TextToSpeech.ERROR) {
+                      speaking = false;
+                      restartListening(500);
+                  } else {
+                      handler.postDelayed(speakWatchdog, 4000L + message.length() * 90L);
+                  }
+              }
+
+              private void speechFinished() {
+                  handler.removeCallbacks(speakWatchdog);
+                  speaking = false;
+                  restartListening(300);
+              }
+
+              // ---------- Actions ----------
+
+              private boolean launch(Intent intent) {
+                  try {
+                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      startActivity(intent);
+                      return true;
+                  } catch (Exception error) {
+                      return false;
+                  }
               }
 
               private void execute(String action, String param, String reply) {
@@ -662,22 +889,22 @@ jobs:
                       case "remember":
                           remember(param);
                           say(reply.isEmpty()
-                              ? (english ? "I will remember that." : "C'est retenu.")
+                              ? (isEnglish() ? "I will remember that." : "C'est retenu.")
                               : reply);
                           break;
                       case "recall":
                           say(memory.getString(
                               "note",
-                              english
+                              isEnglish()
                                   ? "I do not know anything about you yet."
                                   : "Je ne connais encore aucune information sur toi."));
                           break;
                       case "accessibility_settings":
-                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                          launch(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                           break;
                       default:
                           say(reply.isEmpty()
-                              ? (english
+                              ? (isEnglish()
                                   ? "I do not understand that command yet."
                                   : "Je n'ai pas encore compris cette commande.")
                               : reply);
@@ -685,7 +912,10 @@ jobs:
                   }
               }
 
-              private void localCommand(String said) {
+              // Commandes de secours, sans internet ni clé Gemini.
+              private boolean localCommand(String said) {
+                  boolean handled = true;
+
                   if (has(said, "ouvre whatsapp", "open whatsapp")) {
                       openApp("com.whatsapp", "WhatsApp");
 
@@ -717,12 +947,10 @@ jobs:
                       accessibility(EchoAccessibilityService.scroll(false));
 
                   } else if (said.startsWith("clique ")) {
-                      accessibility(EchoAccessibilityService.clickText(
-                          said.substring(7)));
+                      accessibility(EchoAccessibilityService.clickText(said.substring(7)));
 
                   } else if (said.startsWith("click ")) {
-                      accessibility(EchoAccessibilityService.clickText(
-                          said.substring(6)));
+                      accessibility(EchoAccessibilityService.clickText(said.substring(6)));
 
                   } else if (said.startsWith("cherche ")) {
                       search(said.substring(8));
@@ -753,29 +981,27 @@ jobs:
 
                   } else if (said.startsWith("retiens ")) {
                       remember(said.substring(8));
-                      say(english ? "I will remember that." : "C'est retenu.");
+                      say(isEnglish() ? "I will remember that." : "C'est retenu.");
 
                   } else if (said.startsWith("remember ")) {
                       remember(said.substring(9));
-                      say(english ? "I will remember that." : "C'est retenu.");
+                      say(isEnglish() ? "I will remember that." : "C'est retenu.");
 
-                  } else if (has(said,
-                      "que sais tu de moi",
-                      "what do you know about me")) {
+                  } else if (has(said, "que sais tu de moi", "what do you know about me")) {
                       say(memory.getString(
                           "note",
-                          english
+                          isEnglish()
                               ? "I do not know anything about you yet."
                               : "Je ne connais encore aucune information sur toi."));
 
                   } else if (has(said, "accessibilité", "accessibility settings")) {
-                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      launch(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
 
                   } else {
-                      say(english
-                          ? "I do not understand that command yet."
-                          : "Je n'ai pas encore compris cette commande.");
+                      handled = false;
                   }
+
+                  return handled;
               }
 
               private boolean has(String text, String french, String englishText) {
@@ -790,34 +1016,31 @@ jobs:
 
               private void accessibility(boolean done) {
                   if (done) {
-                      say(english ? "Done." : "C'est fait.");
+                      say(isEnglish() ? "Done." : "C'est fait.");
                   } else {
-                      say(english
+                      say(isEnglish()
                           ? "Activate Echo in Accessibility settings first."
                           : "Active Echo dans les réglages Accessibilité.");
                   }
               }
 
               private void openApp(String packageName, String appName) {
-                  Intent intent =
-                      getPackageManager().getLaunchIntentForPackage(packageName);
+                  Intent intent = getPackageManager().getLaunchIntentForPackage(packageName);
 
                   if (intent == null) {
-                      say(appName + (english
-                          ? " is not installed."
-                          : " n'est pas installé."));
+                      say(appName + (isEnglish() ? " is not installed." : " n'est pas installé."));
                       return;
                   }
 
-                  startActivity(intent);
-                  say(english ? "Opening " + appName : "J'ouvre " + appName);
+                  launch(intent);
+                  say(isEnglish() ? "Opening " + appName : "J'ouvre " + appName);
               }
 
               private void openAppByName(String name) {
                   String wanted = name.toLowerCase(Locale.ROOT).trim();
 
                   if (wanted.isEmpty()) {
-                      say(english ? "Which app?" : "Quelle application ?");
+                      say(isEnglish() ? "Which app?" : "Quelle application ?");
                       return;
                   }
 
@@ -848,34 +1071,28 @@ jobs:
                   }
 
                   if (found == null) {
-                      say(name + (english
-                          ? " is not installed."
-                          : " n'est pas installé."));
+                      say(name + (isEnglish() ? " is not installed." : " n'est pas installé."));
                       return;
                   }
 
-                  Intent launch =
-                      pm.getLaunchIntentForPackage(found.activityInfo.packageName);
+                  Intent launch = pm.getLaunchIntentForPackage(found.activityInfo.packageName);
 
-                  if (launch == null) {
-                      say(name + (english
-                          ? " cannot be opened."
-                          : " ne peut pas être ouvert."));
+                  if (launch == null || !launch(launch)) {
+                      say(name + (isEnglish() ? " cannot be opened." : " ne peut pas être ouvert."));
                       return;
                   }
 
-                  startActivity(launch);
-                  say(english ? "Opening " + name : "J'ouvre " + name);
+                  say(isEnglish() ? "Opening " + name : "J'ouvre " + name);
               }
 
               private void search(String text) {
-                  try {
-                      Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
-                      intent.putExtra(SearchManager.QUERY, text);
-                      startActivity(intent);
-                      say(english ? "Searching " + text : "Je cherche " + text);
-                  } catch (Exception error) {
-                      say(english
+                  Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
+                  intent.putExtra(SearchManager.QUERY, text);
+
+                  if (launch(intent)) {
+                      say(isEnglish() ? "Searching " + text : "Je cherche " + text);
+                  } else {
+                      say(isEnglish()
                           ? "I cannot search right now."
                           : "Je ne peux pas chercher pour le moment.");
                   }
@@ -888,29 +1105,22 @@ jobs:
                       address = "https://" + address;
                   }
 
-                  try {
-                      startActivity(new Intent(
-                          Intent.ACTION_VIEW,
-                          Uri.parse(address)));
-
-                      say(english ? "Opening website." : "J'ouvre le site.");
-
-                  } catch (Exception error) {
-                      say(english
+                  if (launch(new Intent(Intent.ACTION_VIEW, Uri.parse(address)))) {
+                      say(isEnglish() ? "Opening website." : "J'ouvre le site.");
+                  } else {
+                      say(isEnglish()
                           ? "I cannot open this website."
                           : "Je ne peux pas ouvrir ce site.");
                   }
               }
 
               private void mapSearch(String place) {
-                  try {
-                      Uri map = Uri.parse("geo:0,0?q=" + Uri.encode(place));
-                      startActivity(new Intent(Intent.ACTION_VIEW, map));
-                      say(english ? "Opening Maps." : "J'ouvre Maps.");
-                  } catch (Exception error) {
-                      say(english
-                          ? "I cannot open Maps."
-                          : "Je ne peux pas ouvrir Maps.");
+                  Uri map = Uri.parse("geo:0,0?q=" + Uri.encode(place));
+
+                  if (launch(new Intent(Intent.ACTION_VIEW, map))) {
+                      say(isEnglish() ? "Opening Maps." : "J'ouvre Maps.");
+                  } else {
+                      say(isEnglish() ? "I cannot open Maps." : "Je ne peux pas ouvrir Maps.");
                   }
               }
 
@@ -934,19 +1144,14 @@ jobs:
                   } catch (Exception ignored) {
                   }
 
-                  try {
-                      startActivity(alarm);
-                      if (precise) {
-                          say(english ? "Alarm set." : "Alarme créée.");
-                      } else {
-                          say(english
-                              ? "Choose the alarm time."
-                              : "Choisis maintenant l'heure de l'alarme.");
-                      }
-                  } catch (Exception error) {
-                      say(english
-                          ? "I cannot set the alarm."
-                          : "Je ne peux pas créer l'alarme.");
+                  if (!launch(alarm)) {
+                      say(isEnglish() ? "I cannot set the alarm." : "Je ne peux pas créer l'alarme.");
+                  } else if (precise) {
+                      say(isEnglish() ? "Alarm set." : "Alarme créée.");
+                  } else {
+                      say(isEnglish()
+                          ? "Choose the alarm time."
+                          : "Choisis maintenant l'heure de l'alarme.");
                   }
               }
 
@@ -954,7 +1159,7 @@ jobs:
                   String clean = number.replaceAll("[^0-9+]", "");
 
                   if (clean.isEmpty()) {
-                      say(english
+                      say(isEnglish()
                           ? "Say the phone number using digits."
                           : "Dis le numéro avec des chiffres.");
                       return;
@@ -962,25 +1167,213 @@ jobs:
 
                   Intent dial = new Intent(Intent.ACTION_DIAL);
                   dial.setData(Uri.parse("tel:" + clean));
-                  startActivity(dial);
+                  launch(dial);
 
-                  say(english
+                  say(isEnglish()
                       ? "I prepared the call. Press the call button to confirm."
                       : "J'ai préparé l'appel. Appuie sur le bouton pour confirmer.");
               }
+          }
+          EOF
 
-              private void say(String message) {
-                  status.setText(message);
-                  voice.setLanguage(english ? Locale.US : Locale.FRENCH);
-                  voice.speak(message, TextToSpeech.QUEUE_FLUSH, null, "echo");
+          cat > app/src/main/java/com/echo/assistant/MainActivity.java <<'EOF'
+          package com.echo.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity {
+              private TextView status;
+              private Button startButton;
+              private EditText keyField;
+              private SharedPreferences memory;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
+
+                  LinearLayout screen = new LinearLayout(this);
+                  screen.setOrientation(LinearLayout.VERTICAL);
+                  screen.setGravity(Gravity.CENTER);
+                  screen.setPadding(42, 42, 42, 42);
+
+                  TextView title = new TextView(this);
+                  title.setText("Echo");
+                  title.setTextSize(34);
+                  title.setGravity(Gravity.CENTER);
+
+                  status = new TextView(this);
+                  status.setText(EchoService.running
+                      ? "Echo écoute. Dis « Echo » puis ta commande."
+                      : "Appuie sur Activer Echo.");
+                  status.setTextSize(17);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 32, 0, 32);
+
+                  startButton = button("Activer Echo", v -> toggleEcho());
+
+                  Button french = button("Français", v -> {
+                      memory.edit().putBoolean("english", false).apply();
+                      status.setText("Mode français activé.");
+                  });
+
+                  Button english = button("English", v -> {
+                      memory.edit().putBoolean("english", true).apply();
+                      status.setText("English mode enabled.");
+                  });
+
+                  TextView setup = new TextView(this);
+                  setup.setText("Réglages à faire une seule fois :");
+                  setup.setTextSize(15);
+                  setup.setPadding(0, 32, 0, 8);
+
+                  Button accessibility = button("1. Activer le contrôle Android", v ->
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+
+                  Button overlay = button("2. Autoriser l'affichage par-dessus", v ->
+                      startActivity(new Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()))));
+
+                  Button battery = button("3. Batterie : ne pas restreindre Echo", v ->
+                      startActivity(new Intent(
+                          Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)));
+
+                  keyField = new EditText(this);
+                  keyField.setSingleLine(true);
+                  keyField.setInputType(
+                      InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  updateKeyHint();
+
+                  Button saveKey = button("4. Enregistrer la clé Gemini", v -> {
+                      String typed = keyField.getText().toString().trim();
+                      if (typed.isEmpty()) {
+                          status.setText("Colle d'abord ta clé.");
+                          return;
+                      }
+                      memory.edit().putString("gemini_key", typed).apply();
+                      keyField.setText("");
+                      updateKeyHint();
+                      status.setText("Clé enregistrée.");
+                  });
+
+                  screen.addView(title);
+                  screen.addView(status);
+                  screen.addView(startButton);
+                  screen.addView(french);
+                  screen.addView(english);
+                  screen.addView(setup);
+                  screen.addView(accessibility);
+                  screen.addView(overlay);
+                  screen.addView(battery);
+                  screen.addView(keyField);
+                  screen.addView(saveKey);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  scroll.addView(screen);
+                  setContentView(scroll);
+
+                  requestNeededPermissions();
+              }
+
+              private Button button(String label, View.OnClickListener action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(action);
+                  return b;
+              }
+
+              private void updateKeyHint() {
+                  boolean saved = !memory.getString("gemini_key", "").isEmpty();
+                  keyField.setHint(saved
+                      ? "Clé enregistrée (colle une nouvelle clé pour la remplacer)"
+                      : "Colle ta clé Gemini ici");
               }
 
               @Override
-              protected void onDestroy() {
-                  handler.removeCallbacksAndMessages(null);
-                  if (speech != null) speech.destroy();
-                  if (voice != null) voice.shutdown();
-                  super.onDestroy();
+              protected void onResume() {
+                  super.onResume();
+                  EchoService.listener = text -> {
+                      status.setText(text);
+                      refreshButton();
+                  };
+                  refreshButton();
+                  if (EchoService.running && !EchoService.lastStatus.isEmpty()) {
+                      status.setText(EchoService.lastStatus);
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  EchoService.listener = null;
+                  super.onPause();
+              }
+
+              private void refreshButton() {
+                  startButton.setText(EchoService.running ? "Arrêter Echo" : "Activer Echo");
+              }
+
+              private boolean hasMic() {
+                  return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                      == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void requestNeededPermissions() {
+                  ArrayList<String> need = new ArrayList<>();
+
+                  if (!hasMic()) {
+                      need.add(Manifest.permission.RECORD_AUDIO);
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                              != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+
+                  if (!need.isEmpty()) {
+                      requestPermissions(need.toArray(new String[0]), 10);
+                  }
+              }
+
+              private void toggleEcho() {
+                  if (!hasMic()) {
+                      status.setText("Autorise le micro, puis appuie à nouveau.");
+                      requestNeededPermissions();
+                      return;
+                  }
+
+                  Intent service = new Intent(this, EchoService.class);
+
+                  if (EchoService.running) {
+                      stopService(service);
+                  } else {
+                      startForegroundService(service);
+                  }
+
+                  handler.postDelayed(() -> refreshButton(), 500);
               }
           }
           EOF
@@ -994,5 +1387,5 @@ jobs:
       - name: Save Echo APK
         uses: actions/upload-artifact@v4
         with:
-          name: Echo-APK-v4
+          name: Echo-APK-v5
           path: app/build/outputs/apk/debug/app-debug.apk
