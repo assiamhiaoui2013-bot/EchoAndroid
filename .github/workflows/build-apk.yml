@@ -1,99 +1,309 @@
-                  } else if (said.contains("quelle heure") || said.equals("heure")) {
-                      say("Il est " + new SimpleDateFormat("HH:mm", Locale.FRANCE).format(new Date()));
-                  } else if (said.contains("quelle date") || said.contains("quel jour sommes nous")) {
-                      say("Nous sommes le " + new SimpleDateFormat(
-                          "EEEE d MMMM yyyy", Locale.FRANCE
-                      ).format(new Date()));
-                  } else if (said.equals("arrete") || said.equals("stop") || said.equals("tais toi")) {
-                      active = false;
-                      handler.removeCallbacksAndMessages(null);
-                      speech.cancel();
-                      button.setText("Activer Echo");
-                      sayOnce("D'accord, j'arrête.");
-                  } else if (said.equals("aide") || said.equals("que peux tu faire")) {
-                      say("Je peux ouvrir WhatsApp, YouTube et Chrome, faire une recherche internet, enregistrer une note, lire ta note, et donner l'heure ou la date.");
+name: Build Echo APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Create Echo application
+        run: |
+          mkdir -p app/src/main/java/com/echo/assistant
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Echo"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.6.1' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.echo.assistant'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.echo.assistant'
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.google.android.youtube" />
+                  <package android:name="com.android.chrome" />
+              </queries>
+
+              <application
+                  android:label="Echo"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/echo/assistant/MainActivity.java <<'EOF'
+          package com.echo.assistant;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.SearchManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.util.ArrayList;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              private TextView status;
+              private Button button;
+              private SpeechRecognizer speech;
+              private TextToSpeech voice;
+              private boolean active = false;
+              private SharedPreferences memory;
+
+              @Override
+              public void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  LinearLayout screen = new LinearLayout(this);
+                  screen.setOrientation(LinearLayout.VERTICAL);
+                  screen.setGravity(Gravity.CENTER);
+                  screen.setPadding(48, 48, 48, 48);
+
+                  TextView title = new TextView(this);
+                  title.setText("Echo");
+                  title.setTextSize(32);
+                  title.setGravity(Gravity.CENTER);
+
+                  status = new TextView(this);
+                  status.setText("Appuie sur Activer Echo, puis dis Echo.");
+                  status.setTextSize(18);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 40, 0, 40);
+
+                  button = new Button(this);
+                  button.setText("Activer Echo");
+                  button.setOnClickListener(v -> toggleEcho());
+
+                  screen.addView(title);
+                  screen.addView(status);
+                  screen.addView(button);
+                  setContentView(screen);
+
+                  memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
+                  voice = new TextToSpeech(this, ok -> {
+                      if (ok == TextToSpeech.SUCCESS) {
+                          voice.setLanguage(Locale.FRENCH);
+                      }
+                  });
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
+                  }
+
+                  setupSpeech();
+              }
+
+              private void setupSpeech() {
+                  speech = SpeechRecognizer.createSpeechRecognizer(this);
+
+                  speech.setRecognitionListener(new RecognitionListener() {
+                      public void onReadyForSpeech(Bundle b) {
+                          status.setText("Echo écoute...");
+                      }
+
+                      public void onBeginningOfSpeech() {}
+                      public void onRmsChanged(float v) {}
+                      public void onBufferReceived(byte[] b) {}
+                      public void onEndOfSpeech() {}
+                      public void onPartialResults(Bundle b) {}
+                      public void onEvent(int a, Bundle b) {}
+
+                      public void onError(int error) {
+                          if (active) {
+                              listen();
+                          }
+                      }
+
+                      public void onResults(Bundle results) {
+                          ArrayList<String> words =
+                              results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+
+                          if (words != null && !words.isEmpty()) {
+                              command(words.get(0));
+                          }
+
+                          if (active) {
+                              listen();
+                          }
+                      }
+                  });
+              }
+
+              private void toggleEcho() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
+                      return;
+                  }
+
+                  active = !active;
+                  button.setText(active ? "Arrêter Echo" : "Activer Echo");
+
+                  if (active) {
+                      say("Echo est prêt.");
+                      listen();
                   } else {
-                      say("Je n'ai pas compris. Dis aide pour connaître mes commandes.");
+                      speech.stopListening();
+                      status.setText("Echo est arrêté.");
+                  }
+              }
+
+              private void listen() {
+                  if (!active) {
+                      return;
+                  }
+
+                  Intent intent =
+                      new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_LANGUAGE,
+                      "fr-FR"
+                  );
+
+                  intent.putExtra(
+                      RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                      RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                  );
+
+                  speech.startListening(intent);
+              }
+
+              private void command(String text) {
+                  String said = text.toLowerCase(Locale.FRENCH).trim();
+                  status.setText("Tu as dit : " + text);
+
+                  if (said.startsWith("echo")) {
+                      said = said.substring(4).trim();
+                  }
+
+                  if (said.isEmpty()) {
+                      say("Oui, je t'écoute.");
+                  } else if (said.contains("ouvre whatsapp")) {
+                      openApp("com.whatsapp", "WhatsApp");
+                  } else if (said.contains("ouvre youtube")) {
+                      openApp("com.google.android.youtube", "YouTube");
+                  } else if (said.contains("ouvre chrome")) {
+                      openApp("com.android.chrome", "Chrome");
+                  } else if (said.startsWith("cherche ")) {
+                      search(said.substring(8));
+                  } else if (said.startsWith("retiens ")) {
+                      memory.edit().putString("note", said.substring(8)).apply();
+                      say("C'est retenu.");
+                  } else if (said.contains("que sais tu de moi")) {
+                      say(memory.getString(
+                          "note",
+                          "Je ne connais encore aucune information sur toi."
+                      ));
+                  } else {
+                      say("Je n'ai pas encore compris cette commande.");
                   }
               }
 
               private void openApp(String packageName, String appName) {
-                  Intent open = getPackageManager().getLaunchIntentForPackage(packageName);
+                  Intent open =
+                      getPackageManager().getLaunchIntentForPackage(packageName);
 
                   if (open == null) {
-                      say(appName + " n'est pas installé ou n'est pas accessible.");
+                      say(appName + " n'est pas installé.");
                   } else {
-                      say("J'ouvre " + appName + ".");
-                      handler.postDelayed(() -> {
-                          if (!isFinishing()) {
-                              try {
-                                  open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                  startActivity(open);
-                              } catch (Exception error) {
-                                  say("Je n'arrive pas à ouvrir " + appName + ".");
-                              }
-                          }
-                      }, 250);
+                      say("J'ouvre " + appName);
+                      startActivity(open);
                   }
               }
 
               private void search(String query) {
-                  if (query == null || query.trim().isEmpty()) {
-                      say("Que veux-tu rechercher ?");
-                      return;
+                  try {
+                      Intent search = new Intent(Intent.ACTION_WEB_SEARCH);
+                      search.putExtra(SearchManager.QUERY, query);
+                      startActivity(search);
+                      say("Je cherche " + query);
+                  } catch (Exception error) {
+                      say("Je ne peux pas ouvrir la recherche.");
                   }
-
-                  say("Je lance la recherche pour " + query + ".");
-                  handler.postDelayed(() -> {
-                      try {
-                          Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
-                          intent.putExtra(SearchManager.QUERY, query);
-                          startActivity(intent);
-                      } catch (Exception error) {
-                          Intent browser = new Intent(
-                              Intent.ACTION_VIEW,
-                              android.net.Uri.parse(
-                                  "https://www.google.com/search?q="
-                                  + android.net.Uri.encode(query)
-                              )
-                          );
-                          try {
-                              startActivity(browser);
-                          } catch (Exception ignored) {
-                              say("Je ne peux pas ouvrir de navigateur.");
-                          }
-                      }
-                  }, 250);
               }
 
               private void say(String message) {
                   status.setText(message);
-                  if (voice != null && ttsReady) {
-                      voice.speak(message, TextToSpeech.QUEUE_FLUSH, null, "echo");
-                  } else if (active) {
-                      handler.postDelayed(listenAgain, 700);
-                  }
-              }
-
-              private void sayOnce(String message) {
-                  status.setText(message);
-                  if (voice != null && ttsReady) {
-                      voice.speak(message, TextToSpeech.QUEUE_FLUSH, null, "echo_once");
-                  }
+                  voice.speak(message, TextToSpeech.QUEUE_FLUSH, null, "echo");
               }
 
               @Override
               protected void onDestroy() {
-                  active = false;
-                  handler.removeCallbacksAndMessages(null);
-
                   if (speech != null) {
-                      speech.cancel();
                       speech.destroy();
                   }
 
                   if (voice != null) {
-                      voice.stop();
                       voice.shutdown();
                   }
 
