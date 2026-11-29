@@ -60,8 +60,8 @@ jobs:
                   applicationId 'com.echo.assistant'
                   minSdk 26
                   targetSdk 35
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
               }
 
               compileOptions {
@@ -74,7 +74,7 @@ jobs:
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
               <string name="app_name">Echo</string>
-              <string name="accessibility_description">Echo peut effectuer des actions vocales autorisées: accueil, retour, défilement et clic sur un texte demandé.</string>
+              <string name="accessibility_description">Echo permet les commandes vocales autorisées: accueil, retour, défilement et clic sur un texte.</string>
           </resources>
           EOF
 
@@ -118,7 +118,7 @@ jobs:
                   <service
                       android:name=".EchoAccessibilityService"
                       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-                      android:exported="false">
+                      android:exported="true">
                       <intent-filter>
                           <action android:name="android.accessibilityservice.AccessibilityService" />
                       </intent-filter>
@@ -134,6 +134,7 @@ jobs:
           package com.echo.assistant;
 
           import android.accessibilityservice.AccessibilityService;
+          import android.view.accessibility.AccessibilityEvent;
           import android.view.accessibility.AccessibilityNodeInfo;
           import java.util.List;
 
@@ -146,7 +147,7 @@ jobs:
               }
 
               @Override
-              public void onAccessibilityEvent(android.view.accessibility.AccessibilityEvent event) {
+              public void onAccessibilityEvent(AccessibilityEvent event) {
               }
 
               @Override
@@ -170,9 +171,7 @@ jobs:
 
               public static boolean scroll(boolean down) {
                   if (instance == null) return false;
-                  AccessibilityNodeInfo root = instance.getRootInActiveWindow();
-                  if (root == null) return false;
-                  return scrollNode(root, down);
+                  return scrollNode(instance.getRootInActiveWindow(), down);
               }
 
               private static boolean scrollNode(AccessibilityNodeInfo node, boolean down) {
@@ -194,7 +193,7 @@ jobs:
               }
 
               public static boolean clickText(String text) {
-                  if (instance == null || text.isEmpty()) return false;
+                  if (instance == null || text.trim().isEmpty()) return false;
 
                   AccessibilityNodeInfo root = instance.getRootInActiveWindow();
                   if (root == null) return false;
@@ -225,7 +224,6 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
-          import android.app.AlarmManager;
           import android.app.SearchManager;
           import android.content.Intent;
           import android.content.SharedPreferences;
@@ -255,8 +253,8 @@ jobs:
               private boolean english = false;
 
               @Override
-              public void onCreate(Bundle state) {
-                  super.onCreate(state);
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
 
                   LinearLayout screen = new LinearLayout(this);
                   screen.setOrientation(LinearLayout.VERTICAL);
@@ -276,11 +274,11 @@ jobs:
 
                   startButton = new Button(this);
                   startButton.setText("Activer Echo");
-                  startButton.setOnClickListener(v -> toggle());
+                  startButton.setOnClickListener(v -> toggleEcho());
 
-                  Button frenchButton = new Button(this);
-                  frenchButton.setText("Français");
-                  frenchButton.setOnClickListener(v -> {
+                  Button french = new Button(this);
+                  french.setText("Français");
+                  french.setOnClickListener(v -> {
                       english = false;
                       say("Mode français activé.");
                   });
@@ -292,18 +290,17 @@ jobs:
                       say("English mode enabled.");
                   });
 
-                  Button accessibilityButton = new Button(this);
-                  accessibilityButton.setText("Activer le contrôle Android");
-                  accessibilityButton.setOnClickListener(v -> {
-                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                  });
+                  Button accessibility = new Button(this);
+                  accessibility.setText("Activer le contrôle Android");
+                  accessibility.setOnClickListener(v ->
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
                   screen.addView(title);
                   screen.addView(status);
                   screen.addView(startButton);
-                  screen.addView(frenchButton);
+                  screen.addView(french);
                   screen.addView(englishButton);
-                  screen.addView(accessibilityButton);
+                  screen.addView(accessibility);
                   setContentView(screen);
 
                   memory = getSharedPreferences("echo_memory", MODE_PRIVATE);
@@ -320,10 +317,10 @@ jobs:
                           new String[]{Manifest.permission.RECORD_AUDIO}, 10);
                   }
 
-                  createSpeech();
+                  setupSpeech();
               }
 
-              private void createSpeech() {
+              private void setupSpeech() {
                   speech = SpeechRecognizer.createSpeechRecognizer(this);
 
                   speech.setRecognitionListener(new RecognitionListener() {
@@ -332,19 +329,19 @@ jobs:
                       }
 
                       public void onBeginningOfSpeech() {}
-                      public void onRmsChanged(float v) {}
-                      public void onBufferReceived(byte[] b) {}
+                      public void onRmsChanged(float value) {}
+                      public void onBufferReceived(byte[] buffer) {}
                       public void onEndOfSpeech() {}
-                      public void onPartialResults(Bundle b) {}
-                      public void onEvent(int a, Bundle b) {}
+                      public void onPartialResults(Bundle results) {}
+                      public void onEvent(int eventType, Bundle params) {}
 
-                      public void onError(int code) {
+                      public void onError(int error) {
                           if (active) listen();
                       }
 
-                      public void onResults(Bundle result) {
+                      public void onResults(Bundle results) {
                           ArrayList<String> words =
-                              result.getStringArrayList(
+                              results.getStringArrayList(
                                   SpeechRecognizer.RESULTS_RECOGNITION);
 
                           if (words != null && !words.isEmpty()) {
@@ -356,7 +353,7 @@ jobs:
                   });
               }
 
-              private void toggle() {
+              private void toggleEcho() {
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                           != PackageManager.PERMISSION_GRANTED) {
                       requestPermissions(
@@ -395,77 +392,122 @@ jobs:
 
               private void command(String spoken) {
                   String said = spoken.toLowerCase(Locale.ROOT).trim();
-                  status.setText(spoken);
+
+                  said = said
+                      .replace("écho", "echo")
+                      .replace("éco", "echo")
+                      .replace("eco", "echo");
+
+                  status.setText("Tu as dit : " + spoken);
 
                   int wake = said.indexOf("echo");
-                  if (wake < 0) return;
+
+                  if (wake < 0) {
+                      say(english
+                          ? "Start the command with Echo."
+                          : "Commence la commande par Echo.");
+                      return;
+                  }
 
                   said = said.substring(wake + 4).trim();
 
                   if (said.isEmpty()) {
                       say(english ? "Yes, I am listening." : "Oui, je t'écoute.");
+
                   } else if (has(said, "ouvre whatsapp", "open whatsapp")) {
                       openApp("com.whatsapp", "WhatsApp");
+
                   } else if (has(said, "ouvre youtube", "open youtube")) {
                       openApp("com.google.android.youtube", "YouTube");
+
                   } else if (has(said, "ouvre chrome", "open chrome")) {
                       openApp("com.android.chrome", "Chrome");
+
                   } else if (has(said, "ouvre gmail", "open gmail")) {
                       openApp("com.google.android.gm", "Gmail");
+
                   } else if (has(said, "ouvre maps", "open maps")) {
                       openApp("com.google.android.apps.maps", "Google Maps");
+
                   } else if (has(said, "accueil", "go home")) {
                       accessibility(EchoAccessibilityService.home());
+
                   } else if (has(said, "retour", "go back")) {
                       accessibility(EchoAccessibilityService.back());
+
                   } else if (has(said, "applications récentes", "recent apps")) {
                       accessibility(EchoAccessibilityService.recent());
+
                   } else if (has(said, "descends", "scroll down")) {
                       accessibility(EchoAccessibilityService.scroll(true));
+
                   } else if (has(said, "monte", "scroll up")) {
                       accessibility(EchoAccessibilityService.scroll(false));
+
                   } else if (said.startsWith("clique ")) {
-                      accessibility(EchoAccessibilityService.clickText(said.substring(7)));
+                      accessibility(EchoAccessibilityService.clickText(
+                          said.substring(7)));
+
                   } else if (said.startsWith("click ")) {
-                      accessibility(EchoAccessibilityService.clickText(said.substring(6)));
+                      accessibility(EchoAccessibilityService.clickText(
+                          said.substring(6)));
+
                   } else if (said.startsWith("cherche ")) {
                       search(said.substring(8));
+
                   } else if (said.startsWith("search ")) {
                       search(said.substring(7));
+
                   } else if (said.startsWith("va sur ")) {
                       openWebsite(said.substring(6));
+
                   } else if (said.startsWith("go to ")) {
                       openWebsite(said.substring(6));
+
                   } else if (said.startsWith("maps ")) {
                       mapSearch(said.substring(5));
+
                   } else if (said.startsWith("navigate to ")) {
                       mapSearch(said.substring(12));
+
                   } else if (has(said, "crée une alarme", "set an alarm")) {
                       setAlarm();
+
                   } else if (said.startsWith("appelle ")) {
                       dial(said.substring(8));
+
                   } else if (said.startsWith("call ")) {
                       dial(said.substring(5));
+
                   } else if (said.startsWith("retiens ")) {
                       memory.edit().putString("note", said.substring(8)).apply();
                       say(english ? "I will remember that." : "C'est retenu.");
+
                   } else if (said.startsWith("remember ")) {
                       memory.edit().putString("note", said.substring(9)).apply();
                       say("I will remember that.");
-                  } else if (has(said, "que sais tu de moi", "what do you know about me")) {
-                      say(memory.getString("note",
-                          english ? "I do not know anything about you yet."
-                                  : "Je ne connais encore aucune information sur toi."));
+
+                  } else if (has(said,
+                      "que sais tu de moi",
+                      "what do you know about me")) {
+                      say(memory.getString(
+                          "note",
+                          english
+                              ? "I do not know anything about you yet."
+                              : "Je ne connais encore aucune information sur toi."));
+
                   } else if (has(said, "accessibilité", "accessibility settings")) {
                       startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+
                   } else {
-                      say(english ? "I do not understand that command yet."
-                                  : "Je n'ai pas encore compris cette commande.");
+                      say(english
+                          ? "I do not understand that command yet."
+                          : "Je n'ai pas encore compris cette commande.");
                   }
               }
 
-              private boolean has(String value, String french, String englishText) {
-                  return value.contains(french) || value.contains(englishText);
+              private boolean has(String text, String french, String englishText) {
+                  return text.contains(french) || text.contains(englishText);
               }
 
               private void accessibility(boolean done) {
@@ -474,7 +516,7 @@ jobs:
                   } else {
                       say(english
                           ? "Activate Echo in Accessibility settings first."
-                          : "Active d'abord Echo dans les réglages Accessibilité.");
+                          : "Active Echo dans les réglages Accessibilité.");
                   }
               }
 
@@ -483,7 +525,9 @@ jobs:
                       getPackageManager().getLaunchIntentForPackage(packageName);
 
                   if (intent == null) {
-                      say(appName + (english ? " is not installed." : " n'est pas installé."));
+                      say(appName + (english
+                          ? " is not installed."
+                          : " n'est pas installé."));
                       return;
                   }
 
@@ -499,13 +543,21 @@ jobs:
               }
 
               private void openWebsite(String address) {
-                  if (!address.startsWith("http")) address = "https://" + address;
+                  if (!address.startsWith("http")) {
+                      address = "https://" + address;
+                  }
+
                   try {
-                      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));
+                      startActivity(new Intent(
+                          Intent.ACTION_VIEW,
+                          Uri.parse(address)));
+
                       say(english ? "Opening website." : "J'ouvre le site.");
+
                   } catch (Exception error) {
-                      say(english ? "I cannot open this website."
-                                  : "Je ne peux pas ouvrir ce site.");
+                      say(english
+                          ? "I cannot open this website."
+                          : "Je ne peux pas ouvrir ce site.");
                   }
               }
 
@@ -519,16 +571,28 @@ jobs:
                   Intent alarm = new Intent(AlarmClock.ACTION_SET_ALARM);
                   alarm.putExtra(AlarmClock.EXTRA_MESSAGE, "Echo");
                   startActivity(alarm);
-                  say(english ? "Choose the alarm time." : "Choisis maintenant l'heure de l'alarme.");
+                  say(english
+                      ? "Choose the alarm time."
+                      : "Choisis maintenant l'heure de l'alarme.");
               }
 
               private void dial(String number) {
+                  String clean = number.replaceAll("[^0-9+]", "");
+
+                  if (clean.isEmpty()) {
+                      say(english
+                          ? "Say the phone number using digits."
+                          : "Dis le numéro avec des chiffres.");
+                      return;
+                  }
+
                   Intent dial = new Intent(Intent.ACTION_DIAL);
-                  dial.setData(Uri.parse("tel:" + number.replaceAll("[^0-9+]", "")));
+                  dial.setData(Uri.parse("tel:" + clean));
                   startActivity(dial);
+
                   say(english
-                      ? "I prepared the call. You must press the call button."
-                      : "J'ai préparé l'appel. Tu dois appuyer sur le bouton d'appel.");
+                      ? "I prepared the call. Press the call button to confirm."
+                      : "J'ai préparé l'appel. Appuie sur le bouton pour confirmer.");
               }
 
               private void say(String message) {
@@ -555,5 +619,5 @@ jobs:
       - name: Save Echo APK
         uses: actions/upload-artifact@v4
         with:
-          name: Echo-APK-v2
+          name: Echo-APK-v3
           path: app/build/outputs/apk/debug/app-debug.apk
